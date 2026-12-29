@@ -1,0 +1,183 @@
+name: Sync upstream on release
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync fork to latest upstream release (if new)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GH_REPO"]
+          API = "https://api.github.com"
+
+          def api(path, method="GET", data=None):
+              body = None if data is None else json.dumps(data).encode()
+              req = urllib.request.Request(
+                  API + path,
+                  data=body,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      raw = resp.read().decode()
+                      return json.loads(raw) if raw.strip() else {}
+              except urllib.error.HTTPError as e:
+                  msg = e.read().decode(errors="replace")
+                  raise SystemExit(f"GitHub API {method} {path} failed: {e.code} {msg}") from e
+
+          repo = api(f"/repos/{REPO}")
+          upstream = repo["parent"]["full_name"]
+          branch = repo["default_branch"]
+
+          latest = api(f"/repos/{upstream}/releases/latest")
+          release = latest["tag_name"]
+          print(f"Latest upstream release: {release}")
+
+          refs = api(f"/repos/{REPO}/git/matching-refs/tags/sync")
+          if any(r["ref"].endswith(f"-{release}") for r in refs):
+              print(f"Already synced to {release}; nothing to do.")
+              raise SystemExit(0)
+
+          releases = api(f"/repos/{upstream}/releases?per_page=10")
+          prev = next((r for r in releases if r["tag_name"] != release), None)
+          prev_tag = prev["tag_name"] if prev else "none"
+          prev_date = (prev.get("published_at") or "unknown") if prev else "unknown"
+
+          ahead_by = "unknown"
+          if prev:
+              cmp_path = f"/repos/{upstream}/compare/" + urllib.parse.quote(
+                  f"{prev_tag}...{release}", safe="..."
+              )
+              comp = api(cmp_path)
+              ahead_by = comp.get("ahead_by", "unknown")
+
+          # Dereference the (possibly annotated) upstream release tag to its commit.
+          ref = api(f"/repos/{upstream}/git/ref/tags/{urllib.parse.quote(release, safe='')}")
+          obj = ref["object"]
+          while obj["type"] == "tag":
+              obj = api(f"/repos/{upstream}/git/tags/{obj['sha']}")["object"]
+          release_sha = obj["sha"]
+
+          commit = api(f"/repos/{upstream}/git/commits/{release_sha}")
+          tree_sha = commit["tree"]["sha"]
+
+          # Keep this workflow alive on top of the release commit.
+          wf = api(
+              f"/repos/{REPO}/contents/.github/workflows/sync-upstream.yml?ref={urllib.parse.quote(branch, safe='')}"
+          )
+          workflow_bytes = base64.b64decode(wf["content"])
+          blob = api(
+              f"/repos/{REPO}/git/blobs",
+              "POST",
+              {
+                  "content": base64.b64encode(workflow_bytes).decode(),
+                  "encoding": "base64",
+              },
+          )
+          tree = api(
+              f"/repos/{REPO}/git/trees",
+              "POST",
+              {
+                  "base_tree": tree_sha,
+                  "tree": [
+                      {
+                          "path": ".github/workflows/sync-upstream.yml",
+                          "mode": "100644",
+                          "type": "blob",
+                          "sha": blob["sha"],
+                      }
+                  ],
+              },
+          )
+
+          now = datetime.now(timezone.utc)
+          date_str = now.strftime("%Y%m%d")
+          now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+          tag_name = f"sync-{date_str}-{release}"
+
+          release_body = (latest.get("body") or "").strip()[:6000] or "(upstream release has no notes)"
+
+          tag_message = (
+              f"Release sync {tag_name}\n\n"
+              f"Upstream: {upstream}\n"
+              f"Fork branch: {branch}\n"
+              f"Release: {release} ({latest.get('name') or release})\n"
+              f"Published (UTC): {latest.get('published_at') or 'unknown'}\n"
+              f"Previous release: {prev_tag} ({prev_date})\n"
+              f"Commits between releases: {ahead_by}\n"
+              f"Release commit: {release_sha}\n"
+              f"Synced at (UTC): {now_iso}\n\n"
+              f"This fork branch points to the release commit plus one "
+              f"workflow-only commit on top; this tag points directly "
+              f"to the pure upstream release commit.\n\n"
+              f"## Upstream release notes\n{release_body}\n"
+          )
+
+          new_commit = api(
+              f"/repos/{REPO}/git/commits",
+              "POST",
+              {
+                  "message": f"ci: release sync {release} ({date_str})\n\n{tag_message}",
+                  "tree": tree["sha"],
+                  "parents": [release_sha],
+              },
+          )
+          api(
+              f"/repos/{REPO}/git/refs/heads/{urllib.parse.quote(branch, safe='')}",
+              "PATCH",
+              {"sha": new_commit["sha"], "force": True},
+          )
+
+          tag_obj = api(
+              f"/repos/{REPO}/git/tags",
+              "POST",
+              {
+                  "tag": tag_name,
+                  "message": tag_message,
+                  "object": release_sha,
+                  "type": "commit",
+                  "tagger": {
+                      "name": "github-actions[bot]",
+                      "email": "41898282+github-actions[bot]@users.noreply.github.com",
+                      "date": now_iso,
+                  },
+              },
+          )
+          api(
+              f"/repos/{REPO}/git/refs",
+              "POST",
+              {"ref": f"refs/tags/{tag_name}", "sha": tag_obj["sha"]},
+          )
+
+          print(f"Synced {branch} to {release} ({release_sha}); tag {tag_name}")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as fh:
+                  fh.write(f"## Release sync\n\n{tag_message}\n")
+          PY

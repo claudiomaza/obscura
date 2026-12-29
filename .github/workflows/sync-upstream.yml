@@ -55,7 +55,7 @@ jobs:
           now = datetime.now(timezone.utc); date_str = now.strftime("%Y%m%d"); now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
           tag_name = f"sync-{date_str}-{release}"
           release_body = (latest.get("body") or "").strip()[:6000] or "(upstream release has no notes)"
-          tag_message = f"Release sync {tag_name}\n\nUpstream: {upstream}\nFork branch: {branch}\nRelease: {release} ({latest.get('name') or release})\nPublished (UTC): {latest.get('published_at') or 'unknown'}\nPrevious release: {prev_tag} ({prev_date})\nCommits between releases: {ahead_by}\nRelease commit: {release_sha}\nSynced at (UTC): {now_iso}\n\nThis fork branch points to the release commit plus one workflow-only commit on top; this tag points directly to the pure upstream release commit.\n\n## Upstream release notes\n{release_body}\n"
+          tag_message = f"Release sync {tag_name}\n\nUpstream: {upstream}\nFork branch: {branch}\nRelease: {release} ({latest.get('name') or release})\nPublished (UTC): {latest.get('published_at') or 'unknown'}\nPrevious release: {prev_tag} ({prev_date})\nCommits between releases: {ahead_by}\nRelease commit: {release_sha}\nSynced at (UTC): {now_iso}\n\nThis fork branch points to the release commit plus one workflow-only commit on top; this tag points to that sync commit; the pure upstream release commit is named above.\n\n## Upstream release notes\n{release_body}\n"
           out = {"upstream": upstream, "branch": branch, "release": release, "release_sha": release_sha, "tag_name": tag_name, "date_str": date_str, "now_iso": now_iso, "tag_message": tag_message}
           json.dump(out, open("/tmp/plan.json", "w"))
           open("/tmp/tagmsg.txt", "w").write(tag_message)
@@ -73,16 +73,33 @@ jobs:
           git fetch --no-tags origin "$BRANCH"
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "$RELEASE_SHA" || git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/heads/main"
           git cat-file -e "$RELEASE_SHA^{commit}"
-          mkdir -p .github/workflows
-          cp .github/workflows/sync-upstream.yml /tmp/sync-upstream.yml.bak
+          # Preserve ALL current workflow files: the Actions token may not
+          # create/update other workflow files, so the pushed commit must
+          # not change any .github/workflows/* except our own sync file.
+          rm -rf /tmp/workflows-bak && cp -r .github/workflows /tmp/workflows-bak
           git checkout --detach "$RELEASE_SHA"
-          mkdir -p .github/workflows
-          cp /tmp/sync-upstream.yml.bak .github/workflows/sync-upstream.yml
-          git add .github/workflows/sync-upstream.yml
+          rm -rf .github/workflows
+          cp -r /tmp/workflows-bak .github/workflows
+          git add .github/workflows
           { echo "ci: release sync $TAG_NAME ($DATE_STR)"; echo; cat /tmp/tagmsg.txt; } > /tmp/commitmsg.txt
-          GIT_AUTHOR_DATE="$NOW_ISO" GIT_COMMITTER_DATE="$NOW_ISO" git commit -F /tmp/commitmsg.txt || echo "nothing to commit (workflow identical at release)"
+          GIT_AUTHOR_DATE="$NOW_ISO" GIT_COMMITTER_DATE="$NOW_ISO" git commit -F /tmp/commitmsg.txt || echo "nothing to commit (workflows identical at release)"
           git push --force origin "HEAD:refs/heads/$BRANCH"
-          GIT_AUTHOR_DATE="$NOW_ISO" GIT_COMMITTER_DATE="$NOW_ISO" git tag -a -f "$TAG_NAME" "$RELEASE_SHA" -F /tmp/tagmsg.txt
-          git push --force origin "refs/tags/$TAG_NAME"
+          # The tag object must be created via REST: pushing the tag with
+          # git makes GitHub scan the target tree and reject commits whose
+          # tree contains upstream workflow files the token may not touch.
+          python3 - <<'PY2'
+          import json, os, urllib.request
+          plan = json.load(open("/tmp/plan.json"))
+          import subprocess
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+          body = json.dumps({"tag": plan["tag_name"], "message": plan["tag_message"], "object": head_sha, "type": "commit", "tagger": {"name": "github-actions[bot]", "email": "41898282+github-actions[bot]@users.noreply.github.com", "date": plan["now_iso"]}}).encode()
+          req = urllib.request.Request("https://api.github.com/repos/" + os.environ["GH_REPO"] + "/git/tags", data=body, method="POST", headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+          with urllib.request.urlopen(req) as r:
+              tag_obj = json.loads(r.read().decode())
+          body2 = json.dumps({"ref": "refs/tags/" + plan["tag_name"], "sha": tag_obj["sha"]}).encode()
+          req2 = urllib.request.Request("https://api.github.com/repos/" + os.environ["GH_REPO"] + "/git/refs", data=body2, method="POST", headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+          with urllib.request.urlopen(req2) as r:
+              print("tag created:", r.status)
+          PY2
           { echo "## Release sync"; echo; cat /tmp/tagmsg.txt; } >> "$GITHUB_STEP_SUMMARY"
           echo "Synced $BRANCH to $TAG_NAME ($RELEASE_SHA)"

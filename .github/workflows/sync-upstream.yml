@@ -37,7 +37,8 @@ jobs:
           print(f"Latest upstream release: {release}")
           refs = api(f"/repos/{REPO}/git/matching-refs/tags/sync")
           if any(r["ref"].endswith(f"-{release}") for r in refs):
-              print(f"Already synced to {release}; nothing to do."); raise SystemExit(0)
+              print(f"Already synced to {release}; nothing to do.")
+              open("/tmp/already.txt", "w").write("1"); raise SystemExit(0)
           releases = api(f"/repos/{upstream}/releases?per_page=20")
           prev = next((r for r in releases if r["tag_name"] != release and not r.get("prerelease")), None)
           prev_tag = prev["tag_name"] if prev else "none"
@@ -60,6 +61,7 @@ jobs:
           open("/tmp/tagmsg.txt", "w").write(tag_message)
           print(f"Plan ready: {tag_name} -> {release_sha[:10]} (prev {prev_tag}, +{ahead_by})")
           PY
+          if [ -f /tmp/already.txt ]; then echo "Nothing to do."; exit 0; fi
           UPSTREAM=$(python3 -c "import json; print(json.load(open('/tmp/plan.json'))['upstream'])")
           BRANCH=$(python3 -c "import json; print(json.load(open('/tmp/plan.json'))['branch'])")
           RELEASE_SHA=$(python3 -c "import json; print(json.load(open('/tmp/plan.json'))['release_sha'])")

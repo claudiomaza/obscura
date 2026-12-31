@@ -1,0 +1,42 @@
+name: Build binary (Actions)
+# Compila obscura-cli (bins obscura + obscura-worker) en el tag sync-*.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag sync-* a compilar"
+        required: true
+        default: "main"
+  push:
+    tags: ["build-*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release obscura-cli (linux x86_64, sin render)
+        run: |
+          set -euo pipefail
+          cargo build --profile release-dist --locked -p obscura-cli --bins --no-default-features
+          mkdir -p bin
+          install -m 0755 target/release-dist/obscura bin/obscura-linux-amd64
+          install -m 0755 target/release-dist/obscura-worker bin/obscura-worker-linux-amd64
+          (cd bin && sha256sum obscura-linux-amd64 obscura-worker-linux-amd64 > SHA256SUMS)
+          ls -lh bin
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-${{ github.sha }}
+          name: "build ${{ github.sha }}"
+          prerelease: true
+          files: bin/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-linux-amd64
+          path: bin/*
